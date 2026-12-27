@@ -731,14 +731,16 @@ fn large_folder_checks_every_header_and_reports_the_first_refusal_in_walk_order(
     // Supply the walk order directly: directory enumeration order varies by filesystem.
     let mut files = vec![("ok".to_owned(), 4); 512];
     files[511].0 = "last".into();
-    files[255].0 = "first".into();
-    let error = check_folder_contents(root, &files).unwrap_err();
+    files[510].0 = "first".into();
+    let error = check_folder_parallel(root, &files, 4).unwrap_err();
     assert!(error.starts_with("first: unsupported executable"), "{error}");
     std::fs::write(root.join("first"), b"data").unwrap();
-    let error = check_folder_contents(root, &files).unwrap_err();
+    let error = check_folder_parallel(root, &files, 4).unwrap_err();
     assert!(error.starts_with("last: unsupported executable"), "{error}");
+    // No spawned workers: the caller must still reach the last file.
+    assert_eq!(check_folder_parallel(root, &files, 1).unwrap_err(), error);
     std::fs::write(root.join("last"), b"data").unwrap();
-    check_folder_contents(root, &files).unwrap();
+    check_folder_parallel(root, &files, 4).unwrap();
 }
 
 #[test]

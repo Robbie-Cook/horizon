@@ -1533,37 +1533,44 @@ pub(crate) fn check_file<R: Read>(
 }
 
 fn check_folder_contents(root: &Path, files: &[(String, u64)]) -> Result<(), String> {
-    let check = |part: &[(String, u64)]| {
-        part.iter()
-            .try_for_each(|(name, _)| check_folder_file(root, name))
-    };
     // Opening thousands of freshly staged files serially can dominate Play on Windows.
-    // Keep small folders inline and bound both the number of workers and open files.
     if !cfg!(windows) || files.len() < 256 {
-        return check(files);
+        return files
+            .iter()
+            .try_for_each(|(name, _)| check_folder_file(root, name));
     }
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let size = files.len().div_ceil(workers.min(16)).max(128);
-    let (first, rest) = files.split_at(size);
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = rest
-            .chunks(size)
-            .map(|part| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || check(part))
-                    .map_err(|_| part)
-            })
-            .collect();
-        // Report the first refusal in walk order, even if a later chunk finishes first.
-        // If a thread could not start, check its files here instead.
-        check(first)?;
-        for job in jobs {
-            match job {
-                Ok(handle) => handle.join().unwrap()?,
-                Err(part) => check(part)?,
-            }
+    check_folder_parallel(root, files, workers.min(16).min(files.len() / 128))
+}
+
+fn check_folder_parallel(
+    root: &Path,
+    files: &[(String, u64)],
+    readers: usize,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // Claim files in walk order. Stop issuing work on refusal, but let in-flight
+    // checks finish: an earlier file can still determine the error we report.
+    let next = AtomicUsize::new(0);
+    let check = || loop {
+        let index = next.fetch_add(1, Relaxed);
+        let (name, _) = files.get(index)?;
+        if let Err(error) = check_folder_file(root, name) {
+            next.store(files.len(), Relaxed);
+            return Some((index, error));
         }
-        Ok(())
+    };
+    std::thread::scope(|scope| {
+        // The caller drains the same queue even if no worker can start.
+        let jobs: Vec<_> = (1..readers)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, check).ok())
+            .collect();
+        check()
+            .into_iter()
+            .chain(jobs.into_iter().filter_map(|job| job.join().unwrap()))
+            .min_by_key(|(index, _)| *index)
+            .map_or(Ok(()), |(_, error)| Err(error))
     })
 }
 
