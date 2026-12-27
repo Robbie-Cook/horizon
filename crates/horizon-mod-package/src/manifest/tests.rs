@@ -733,7 +733,10 @@ fn large_folder_checks_every_header_and_reports_the_first_refusal_in_walk_order(
     files[511].0 = "last".into();
     files[510].0 = "first".into();
     let error = check_folder_parallel(root, &files, 4).unwrap_err();
-    assert!(error.starts_with("first: unsupported executable"), "{error}");
+    assert!(
+        error.starts_with("first: unsupported executable"),
+        "{error}"
+    );
     std::fs::write(root.join("first"), b"data").unwrap();
     let error = check_folder_parallel(root, &files, 4).unwrap_err();
     assert!(error.starts_with("last: unsupported executable"), "{error}");
