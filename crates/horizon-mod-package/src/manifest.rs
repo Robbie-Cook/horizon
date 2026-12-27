@@ -1001,9 +1001,7 @@ impl Package {
             }
             check_folder_file(path, MANIFEST)?;
             has_wasm = std::fs::symlink_metadata(path.join(WASM)).is_ok();
-            for (name, _) in crate::content::folder_files(path)? {
-                check_folder_file(path, &name)?;
-            }
+            check_folder_contents(path, &crate::content::folder_files(path)?)?;
             read_manifest_text(
                 std::fs::File::open(path.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?,
             )?
@@ -1532,6 +1530,41 @@ pub(crate) fn check_file<R: Read>(
         return Err(ContentFileError::Executable(name.into()));
     }
     Ok(())
+}
+
+fn check_folder_contents(root: &Path, files: &[(String, u64)]) -> Result<(), String> {
+    let check = |part: &[(String, u64)]| {
+        part.iter()
+            .try_for_each(|(name, _)| check_folder_file(root, name))
+    };
+    // Opening thousands of freshly staged files serially can dominate Play on Windows.
+    // Keep small folders inline and bound both the number of workers and open files.
+    if !cfg!(windows) || files.len() < 256 {
+        return check(files);
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let size = files.len().div_ceil(workers.min(16)).max(128);
+    let (first, rest) = files.split_at(size);
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = rest
+            .chunks(size)
+            .map(|part| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || check(part))
+                    .map_err(|_| part)
+            })
+            .collect();
+        // Report the first refusal in walk order, even if a later chunk finishes first.
+        // If a thread could not start, check its files here instead.
+        check(first)?;
+        for job in jobs {
+            match job {
+                Ok(handle) => handle.join().unwrap()?,
+                Err(part) => check(part)?,
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Refuses the project folder's file `name` unless it is a regular file a package may carry.
